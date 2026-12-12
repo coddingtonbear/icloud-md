@@ -368,10 +368,20 @@ program
       'places. Run "status" first to see exactly what push will do, including anything it would refuse.',
   )
   .option("--dry-run", "report what would be pushed without changing anything")
-  .action(async (directory: string | undefined, opts: { dryRun?: boolean }, command: Command) => {
+  .option(
+    "--create-tables",
+    "turn Markdown pipe tables in edited notes into real Notes tables (only in your own notes that have no table yet)",
+  )
+  .option("--delete-tables", "delete a Notes table whose Markdown table was removed from the note (only in your own notes)")
+  .action(async (directory: string | undefined, opts: { dryRun?: boolean; createTables?: boolean; deleteTables?: boolean }, command: Command) => {
     const context = contextFor(command);
     const targetDir = await resolveTargetDir(directory);
-    const result = await runPush(targetDir, { dryRun: opts.dryRun === true, onLoginStatus: makeStatusSink(context) });
+    const result = await runPush(targetDir, {
+      dryRun: opts.dryRun === true,
+      onLoginStatus: makeStatusSink(context),
+      createTables: opts.createTables === true,
+      deleteTables: opts.deleteTables === true,
+    });
     emitResult(context, result, (r) => {
       printNotices(r.notices);
       for (const entry of r.entries) {
