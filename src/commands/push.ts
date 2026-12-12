@@ -9,6 +9,7 @@ import type { SyncNotice } from "../progress.js";
 import {
   createFolderRecord,
   createNoteRecord,
+  createZoneRecord,
   lookupRecords,
   noteZone,
   updateNoteRecord,
@@ -37,10 +38,12 @@ import { classifyNoteRecord, storesTextAsAsset, TEXT_AS_ASSET_REASON, type NoteD
 import { CorruptStateFileError, NotClonedDirectoryError, NotesUnavailableError } from "../errors.js";
 import { buildNoteCreateFields, buildNoteMoveFields, buildNoteTrashFields, buildNoteUpdateFields } from "../notes/encodeNoteRecord.js";
 import { noteDirOf, stateDirIndex, type StateDirInfo } from "../notes/folderLayout.js";
-import { planEmbedRepresentations } from "../notes/embedPushEdit.js";
+import { lineAbove, planEmbedRepresentations } from "../notes/embedPushEdit.js";
 import { isEnoent } from "../fsUtil.js";
 import { hasConflictMarkers, mergeNoteVersions } from "../notes/mergeConflict.js";
-import { decodeNoteEmbedSlots, hasAttachmentReference, OBJECT_REPLACEMENT_CHARACTER, type EmbedSlot } from "../notes/noteAttachments.js";
+import { decodeNoteEmbedSlots, hasAttachmentReference, isTableUti, OBJECT_REPLACEMENT_CHARACTER, TABLE_UTI, type EmbedSlot } from "../notes/noteAttachments.js";
+import { findMarkdownTableBlocks } from "../notes/markdownTable.js";
+import { attachNewTableEmbeds, buildNewTableDocument, tableAttachmentCreateFields } from "../notes/tableCreate.js";
 import { hasEmbedMarker, hasUnknownContentMarker } from "../notes/unknownContent.js";
 import { readLocalNote } from "../notes/localFileState.js";
 import { recordEpoch } from "../notes/noteEpoch.js";
@@ -103,6 +106,12 @@ export interface PushOptions {
   dryRun?: boolean;
   /** Routes any headless-recovery login status messages; defaults to staying silent (see `resolveFolderAccount`). */
   onLoginStatus?: (message: string) => void;
+  /** Turn Markdown pipe tables in an edited note into real Notes tables, when
+   * the note has no existing table they could be edits of (see tableCreate.ts). */
+  createTables?: boolean;
+  /** Delete a Notes table whose Markdown table was removed from the note
+   * (marks its Attachment `Deleted: 1`, as Apple's client does). */
+  deleteTables?: boolean;
 }
 
 /** A planned entry plus (for a real, non-dry-run push) what actually
@@ -166,7 +175,82 @@ type OkNoteRecordResult = Extract<NoteDecodeResult, { status: "ok" }>;
  * update(s) to submit atomically, plus which of them is the Note record's
  * own text (if any) - needed after a successful push to update local
  * state/file-time metadata the same way the plain-text-only path always did. */
+/**
+ * Phase two of creating a note that has Markdown tables: the edit path's own
+ * table creation, run against the record the create just returned. Same gates,
+ * same order as an edit (Attachment records first, then the note update).
+ */
+async function addTablesToCreatedNote(
+  session: IcloudSession,
+  ckdatabasewsUrl: string,
+  dsid: string,
+  zone: NoteZone,
+  targetDir: string,
+  record: CloudKitRecord,
+  entry: CloneStateNoteEntry,
+  localText: string,
+  replicaId: Uint8Array,
+  modificationDateMs: number,
+  titleMode: TitleMode,
+): Promise<{ ok: true; recordChangeTag: string } | { ok: false; reason: string }> {
+  const summary: PushSummary = { conflicts: [], refused: [] };
+  const prepared = await prepareUpdate(
+    session,
+    ckdatabasewsUrl,
+    dsid,
+    zone,
+    targetDir,
+    record,
+    entry,
+    localText,
+    new Set(),
+    replicaId,
+    modificationDateMs,
+    titleMode,
+    summary,
+    undefined,
+    { create: true, delete: false },
+  );
+  if (!prepared || !prepared.creates?.length || !prepared.noteTextUpdated) {
+    return { ok: false, reason: summary.refused[0] ?? summary.conflicts[0] ?? "no table to place" };
+  }
+  for (const create of prepared.creates) {
+    const created = await createZoneRecord(create.recordType, session, ckdatabasewsUrl, dsid, zone.database, zone.zoneID, create.recordName, create.fields);
+    if (!created.ok) {
+      return { ok: false, reason: `server refused a table: ${created.serverErrorCode}` };
+    }
+  }
+  const results = await updateRecords(session, ckdatabasewsUrl, dsid, zone.database, zone.zoneID, prepared.updates);
+  const noteResult = results[0];
+  if (!noteResult?.ok || results.some((r) => !r.ok)) {
+    return { ok: false, reason: "server rejected the note update that places the tables" };
+  }
+  return { ok: true, recordChangeTag: noteResult.record.recordChangeTag ?? "" };
+}
+
+/** How many real Notes tables `pull` tracks for a note. */
+function trackedTableCount(state: CloneState, recordName: string): number {
+  return Object.values(state.tableAttachments ?? {}).filter((table) => table.noteRecordName === recordName).length;
+}
+
+function tableRemark(prepared: PreparedCandidate): string | undefined {
+  const created = prepared.creates?.length ?? 0;
+  const deleted = prepared.updates.filter((u) => u.recordType === "Attachment" && u.fields.Deleted !== undefined).length;
+  const parts = [created ? `creates ${created} table(s)` : "", deleted ? `deletes ${deleted} table(s)` : ""].filter(Boolean);
+  return parts.length ? parts.join(", ") : undefined;
+}
+
+/** A record to create before a candidate's updates (a new table's Attachment). */
+interface RecordCreate {
+  recordName: string;
+  recordType: string;
+  fields: Record<string, { value: unknown }>;
+}
+
 interface PreparedCandidate {
+  /** Created first, one by one, before `updates` - so the note never points
+   * at an attachment that doesn't exist yet. */
+  creates?: RecordCreate[] | undefined;
   updates: RecordUpdate[];
   noteTextUpdated: boolean;
   /** The new title this update carries, when an `apple-note-title` asked for
@@ -221,7 +305,11 @@ export interface BuildPushPlanResult {
  */
 export async function buildPushPlan(
   targetDir: string,
-  options: { onLoginStatus?: ((message: string) => void) | undefined } = {},
+  options: {
+    onLoginStatus?: ((message: string) => void) | undefined;
+    createTables?: boolean | undefined;
+    deleteTables?: boolean | undefined;
+  } = {},
 ): Promise<BuildPushPlanResult> {
   const state = await openVault(targetDir, migrationReporter(options.onLoginStatus));
   if (!state) {
@@ -368,7 +456,14 @@ export async function buildPushPlan(
     if (titleKey.notice !== undefined) {
       notices.push({ level: "warn", message: titleKey.notice });
     }
-    const titleOnly = local.status === "clean";
+    // With --create-tables, a note whose Markdown has more tables than the note has real
+    // tables still carries some as text in Notes (written before tables were created, or
+    // by another tool): it's a candidate even when unedited, so those tables convert.
+    const tablesStillText =
+      options.createTables === true && local.status === "clean" && entry.sharedZoneOwner === undefined
+        ? findMarkdownTableBlocks(localText).length - trackedTableCount(state, recordName)
+        : 0;
+    const titleOnly = local.status === "clean" && tablesStillText <= 0;
     if (titleOnly && statedTitle === entry.frontmatterTitle) {
       continue;
     }
@@ -1143,10 +1238,22 @@ export async function buildPushPlan(
 
     const fileStat = await stat(path.join(targetDir, file));
     const modificationDateMs = Math.round(fileStat.mtimeMs);
+    // Tables in a new note: checked now (each must build), created right after the note.
+    let newTableCount = 0;
+    if (options.createTables === true && sharedZoneOwner === undefined) {
+      const blocks = findMarkdownTableBlocks(localText);
+      try {
+        for (const block of blocks) buildNewTableDocument(block.grid, replicaIdBytes);
+        newTableCount = blocks.length;
+      } catch (cause) {
+        notices.push({ level: "warn", message: `${file}: its tables stay as text (${cause instanceof Error ? cause.message : String(cause)})` });
+      }
+    }
     entries.push({
       kind: "create",
       file,
       resolution: "ready",
+      ...(newTableCount > 0 ? { remark: `creates ${newTableCount} table(s)` } : {}),
       execute: async () => {
         if (failedFolders.has(folderRecordName)) {
           return { succeeded: false, message: `${file}: skipped - the folder it belongs in could not be created` };
@@ -1204,7 +1311,31 @@ export async function buildPushPlan(
           });
         }
         await recordEpoch(targetDir, recordName, historyRecordNames(state, recordName));
-        return { succeeded: true, message: `Created ${file}` };
+        if (newTableCount === 0) {
+          return { succeeded: true, message: `Created ${file}` };
+        }
+        // Tables, the way Apple's client adds one to a note it just made: the note first
+        // (above), then each table's Attachment record, then the note update that places
+        // them - the same path an edit takes. If that part fails, the note stays with its
+        // tables as text, and the next edit converts them.
+        const tablesAdded = await addTablesToCreatedNote(
+          session,
+          ckdatabasewsUrl,
+          dsid,
+          zone,
+          targetDir,
+          result.record,
+          state.notes[recordName]!,
+          localText,
+          replicaIdBytes,
+          modificationDateMs,
+          titleMode,
+        );
+        if (tablesAdded.ok) {
+          state.notes[recordName] = { ...state.notes[recordName]!, recordChangeTag: tablesAdded.recordChangeTag };
+          return { succeeded: true, message: `Created ${file} with ${newTableCount} table(s)` };
+        }
+        return { succeeded: true, message: `Created ${file}; its tables stay as text until the next edit (${tablesAdded.reason})` };
       },
     });
   }
@@ -1318,6 +1449,7 @@ export async function buildPushPlan(
       titleMode,
       summary,
       requestedTitle,
+      { create: options.createTables === true, delete: options.deleteTables === true },
     );
     if (!prepared) {
       const newConflict = summary.conflicts[conflictsBefore];
@@ -1356,8 +1488,28 @@ export async function buildPushPlan(
       kind: "update",
       file: entry.file,
       resolution: "ready",
-      ...(prepared.retitledTo !== undefined ? { remark: retitleRemark(prepared.retitledTo) } : {}),
+      ...(prepared.retitledTo !== undefined
+        ? { remark: retitleRemark(prepared.retitledTo) }
+        : tableRemark(prepared)
+          ? { remark: tableRemark(prepared)! }
+          : {}),
       execute: async () => {
+        for (const create of prepared.creates ?? []) {
+          const created = await createZoneRecord(
+            create.recordType,
+            session,
+            ckdatabasewsUrl,
+            dsid,
+            zone.database,
+            zone.zoneID,
+            create.recordName,
+            create.fields,
+          );
+          if (!created.ok) {
+            const detail = created.reason ? ` (${created.reason})` : "";
+            return { succeeded: false, message: `${entry.file}: server refused the new table: ${created.serverErrorCode}${detail}` };
+          }
+        }
         const results = await updateRecords(session, ckdatabasewsUrl, dsid, zone.database, zone.zoneID, prepared.updates);
         const failure = results.find((result) => !result.ok);
         if (failure && !failure.ok) {
@@ -1489,7 +1641,11 @@ export async function planRemoteChangedMerge(
  */
 export async function runPush(targetDir: string, options: PushOptions = {}): Promise<PushResult> {
   const dryRun = options.dryRun === true;
-  const { state, entries, notices } = await buildPushPlan(targetDir, { onLoginStatus: options.onLoginStatus });
+  const { state, entries, notices } = await buildPushPlan(targetDir, {
+    onLoginStatus: options.onLoginStatus,
+    createTables: options.createTables,
+    deleteTables: options.deleteTables,
+  });
   const unchanged = countUnchangedNotes(entries, Object.keys(state.notes).length);
 
   if (entries.length === 0) {
@@ -1540,7 +1696,9 @@ async function prepareUpdate(
   titleMode: TitleMode,
   summary: PushSummary,
   requestedTitle?: string | undefined,
+  tables: TableStructureOptions = { create: false, delete: false },
 ): Promise<PreparedCandidate | undefined> {
+  const createTables = tables.create;
   // The mode has to reach the classifier, not just this function: it decides
   // whether `markdownText` (which the local file is a copy of) omits the
   // title, and the round-trip gate has to run on that same projection.
@@ -1567,7 +1725,12 @@ async function prepareUpdate(
     return undefined;
   }
 
-  if (classified.embedSlots.length > 0) {
+  const creatingTables = createTables && findMarkdownTableBlocks(localText).length > 0;
+  if (creatingTables && entry.sharedZoneOwner !== undefined) {
+    summary.refused.push(`${entry.file}: --create-tables only works in your own notes, not in a note shared with you`);
+    return undefined;
+  }
+  if (classified.embedSlots.length > 0 || creatingTables) {
     return prepareEmbedCandidate(
       session,
       ckdatabasewsUrl,
@@ -1583,6 +1746,7 @@ async function prepareUpdate(
       modificationDateMs,
       summary,
       requestedTitle,
+      { create: creatingTables || createTables, delete: tables.delete },
     );
   }
 
@@ -1641,8 +1805,27 @@ async function prepareEmbedCandidate(
   modificationDateMs: number,
   summary: PushSummary,
   requestedTitle?: string | undefined,
+  tables: TableStructureOptions = { create: false, delete: false },
 ): Promise<PreparedCandidate | undefined> {
-  const plan = planEmbedRepresentations(localText, classified.embedSlots, trackedFileAttachmentIds);
+  const createTables = tables.create;
+  // A note that has tables and gains (or loses) some: the last-synced copy says what the
+  // existing tables looked like, so the new ones can be told apart.
+  let existingTableGrids: string[][][] | undefined;
+  let existingTableContexts: string[] | undefined;
+  if ((createTables || tables.delete) && classified.embedSlots.some((slot) => slot.kind === "attachment" && isTableUti(slot.ref.typeUti))) {
+    const base = await readBaseCopy(targetDir, record.recordName);
+    const basePlan = base === undefined ? undefined : planEmbedRepresentations(base, classified.embedSlots, trackedFileAttachmentIds);
+    if (basePlan?.ok) {
+      existingTableGrids = basePlan.tables.map((table) => table.block.grid);
+      existingTableContexts = basePlan.tables.map((table) => lineAbove(base!.replace(/\r\n?/g, "\n"), table.block.startLine));
+    }
+  }
+  const plan = planEmbedRepresentations(localText, classified.embedSlots, trackedFileAttachmentIds, {
+    createTables,
+    deleteTables: tables.delete,
+    ...(existingTableGrids ? { existingTableGrids } : {}),
+    ...(existingTableContexts ? { existingTableContexts } : {}),
+  });
   if (!plan.ok) {
     summary.refused.push(`${entry.file}: ${plan.reason}. Run "icloud-md restore ${entry.file}" to discard your local edit.`);
     return undefined;
@@ -1665,8 +1848,16 @@ async function prepareEmbedCandidate(
     return undefined;
   }
 
+  if (plan.deletedSlots.length > 0 && entry.sharedZoneOwner !== undefined) {
+    summary.refused.push(`${entry.file}: --delete-tables only works in your own notes, not in a note shared with you`);
+    return undefined;
+  }
+  const deletedTableIds = plan.deletedSlots.map((i) => {
+    const slot = classified.embedSlots[i]!;
+    return slot.kind === "attachment" ? slot.ref.attachmentIdentifier : "";
+  });
   const attachmentRecords =
-    plan.tables.length === 0
+    plan.tables.length === 0 && deletedTableIds.length === 0
       ? []
       : await lookupRecords(
           session,
@@ -1674,7 +1865,7 @@ async function prepareEmbedCandidate(
           dsid,
           zone.database,
           zone.zoneID,
-          plan.tables.map((table) => table.ref.attachmentIdentifier),
+          [...plan.tables.map((table) => table.ref.attachmentIdentifier), ...deletedTableIds],
         );
   const attachmentByName = new Map(attachmentRecords.map((r) => [r.recordName, r]));
 
@@ -1724,13 +1915,70 @@ async function prepareEmbedCandidate(
     }
   }
 
+  // Deleted tables: Apple's own shape - the Attachment record stays, marked
+  // `Deleted: 1`, in the same batch as the note text losing its placeholder.
+  for (const id of deletedTableIds) {
+    const attachmentRecord = attachmentByName.get(id);
+    if (!attachmentRecord || attachmentRecord.deleted === true) {
+      summary.conflicts.push(`${entry.file}: a table in this note no longer exists remotely - run "pull" to reconcile`);
+      return undefined;
+    }
+    updates.push({
+      recordName: attachmentRecord.recordName,
+      recordType: "Attachment",
+      recordChangeTag: attachmentRecord.recordChangeTag ?? "",
+      fields: { Deleted: { value: 1 } },
+      parentRecordName: attachmentRecord.parentRecordName,
+    });
+  }
+
   // A retitle has to reach the note record even when every byte of the body
   // is where it was: this note is a candidate at all because its frontmatter
   // asked for a new title, and the body comparison alone would drop it.
   const retitledTo = requestedRetitle(classified, requestedTitle);
+  // New tables: an Attachment record each (created before the note update
+  // points at it), and the note's embed structure grows by exactly them.
+  const creates: RecordCreate[] = [];
+  let expectedSlots: readonly EmbedSlot[] = classified.embedSlots;
+  const newEmbeds: { ordinal: number; attachmentId: string }[] = [];
+  if (plan.newTables.length > 0) {
+    const ids = plan.newTables.map(() => randomUUID().toUpperCase());
+    try {
+      for (const [i, table] of plan.newTables.entries()) {
+        const bytes = buildNewTableDocument(table.block.grid, replicaId);
+        creates.push({
+          recordName: ids[i]!,
+          recordType: "Attachment",
+          fields: tableAttachmentCreateFields(record.recordName, zone.zoneID.zoneName, bytes.toString("base64"), Date.now()),
+        });
+        newEmbeds.push({ ordinal: table.ordinal, attachmentId: ids[i]! });
+      }
+    } catch (cause) {
+      summary.refused.push(`${entry.file}: can't create a table here: ${cause instanceof Error ? cause.message : String(cause)}`);
+      return undefined;
+    }
+    expectedSlots = plan.order.map((o) =>
+      o.kind === "slot"
+        ? classified.embedSlots[o.slotIndex]!
+        : { kind: "attachment" as const, ref: { attachmentIdentifier: ids[o.newIndex]!, typeUti: TABLE_UTI } },
+    );
+  }
+  if (plan.deletedSlots.length > 0 && plan.newTables.length === 0) {
+    expectedSlots = plan.order.map((o) => classified.embedSlots[(o as { slotIndex: number }).slotIndex]!);
+  }
   let noteTextUpdated = false;
-  if (plan.reconstructedBodyText !== classified.markdownText || retitledTo !== undefined) {
-    const textUpdate = prepareNoteTextUpdate(record, classified.bodyText, desired, classified.embedSlots, replicaId, entry, summary);
+  if (plan.reconstructedBodyText !== classified.markdownText || retitledTo !== undefined || creates.length > 0) {
+    const textUpdate = prepareNoteTextUpdate(
+      record,
+      classified.bodyText,
+      desired,
+      expectedSlots,
+      replicaId,
+      entry,
+      summary,
+      newEmbeds,
+      plan.deletedSlots,
+    );
     if (!textUpdate) {
       return undefined;
     }
@@ -1743,13 +1991,17 @@ async function prepareEmbedCandidate(
     // rendering - no note-text update needed (tables may still update).
   }
 
+  if ((creates.length > 0 || deletedTableIds.length > 0) && !noteTextUpdated) {
+    summary.refused.push(`${entry.file}: couldn't place the new table(s) in the note - refusing to push`);
+    return undefined;
+  }
   if (updates.length === 0) {
     // Every table's diff resolved to a no-op and the surrounding prose
     // didn't change either - `readLocalNote` said "modified", but nothing
     // about the note's actual content differs from the last sync.
     return { updates: [], noteTextUpdated: false };
   }
-  return { updates, noteTextUpdated, retitledTo };
+  return { updates, noteTextUpdated, retitledTo, ...(creates.length > 0 ? { creates } : {}) };
 }
 
 /**
@@ -2118,6 +2370,8 @@ export function prepareNoteTextUpdate(
   replicaId: Uint8Array,
   entry: CloneStateNoteEntry,
   summary: PushSummary,
+  newEmbeds: readonly { ordinal: number; attachmentId: string }[] = [],
+  deletedOrdinals: readonly number[] = [],
 ): NoteTextUpdate | undefined {
   const textField = record.fields.TextDataEncrypted;
   if (!textField || typeof textField.value !== "string") {
@@ -2145,9 +2399,61 @@ export function prepareNoteTextUpdate(
   // tombstoning one (or typing a literal one) would sever the CRDT character
   // its attachmentInfo run points at, even if the visible text ends up with
   // the right placeholder count. Embeds can't be moved through this tool.
-  const spliceTouchesPlaceholder = computeSplices(currentBodyText, desired.text).some(
+  // The one exception: placeholders for tables this push creates
+  // (`newEmbeds`). Those are spliced in as a private-use sentinel, never as
+  // U+FFFC: two identical placeholders would let the diff keep an existing
+  // table's character where the new one belongs (and move that table). The
+  // sentinel is swapped for U+FFFC in place after the edit - same length, so
+  // no offset moves.
+  let spliceText = desired.text;
+  if (newEmbeds.length > 0) {
+    if (desired.text.includes(NEW_EMBED_SENTINEL) || currentBodyText.includes(NEW_EMBED_SENTINEL)) {
+      summary.refused.push(`${entry.file}: the note contains the character U+E000 - refusing to create tables in it`);
+      return undefined;
+    }
+    const offsets: number[] = [];
+    for (let i = 0; i < desired.text.length; i += 1) {
+      if (desired.text[i] === OBJECT_REPLACEMENT_CHARACTER) offsets.push(i);
+    }
+    const chars = desired.text.split("");
+    for (const embed of newEmbeds) {
+      const at = offsets[embed.ordinal];
+      if (at === undefined) {
+        summary.refused.push(`${entry.file}: lost track of a new table's position - refusing to push`);
+        return undefined;
+      }
+      chars[at] = NEW_EMBED_SENTINEL;
+    }
+    spliceText = chars.join("");
+  }
+  // Placeholders of tables this push deletes: marked with their own sentinel
+  // in the current text (in place, same length), so the splice removes
+  // exactly those and the gate below still forbids touching any other.
+  let currentForSplice = currentBodyText;
+  if (deletedOrdinals.length > 0) {
+    if (currentBodyText.includes(DELETED_EMBED_SENTINEL) || desired.text.includes(DELETED_EMBED_SENTINEL)) {
+      summary.refused.push(`${entry.file}: the note contains the character U+E001 - refusing to delete tables in it`);
+      return undefined;
+    }
+    const placeholderOffsets: number[] = [];
+    for (let i = 0; i < currentBodyText.length; i += 1) {
+      if (currentBodyText[i] === OBJECT_REPLACEMENT_CHARACTER) placeholderOffsets.push(i);
+    }
+    const chars = currentBodyText.split("");
+    for (const ordinal of deletedOrdinals) {
+      const at = placeholderOffsets[ordinal];
+      if (at === undefined) {
+        summary.refused.push(`${entry.file}: lost track of a deleted table's position - refusing to push`);
+        return undefined;
+      }
+      chars[at] = DELETED_EMBED_SENTINEL;
+    }
+    currentForSplice = chars.join("");
+  }
+  const splices = computeSplices(currentForSplice, spliceText);
+  const spliceTouchesPlaceholder = splices.some(
     (splice) =>
-      currentBodyText.slice(splice.start, splice.start + splice.deleteLength).includes(OBJECT_REPLACEMENT_CHARACTER) ||
+      currentForSplice.slice(splice.start, splice.start + splice.deleteLength).includes(OBJECT_REPLACEMENT_CHARACTER) ||
       splice.insertText.includes(OBJECT_REPLACEMENT_CHARACTER),
   );
   if (spliceTouchesPlaceholder) {
@@ -2164,7 +2470,27 @@ export function prepareNoteTextUpdate(
       summary.refused.push(`${entry.file}: decoder disagreement on the note's current text - refusing to edit`);
       return undefined;
     }
-    const textChanged = applyTextEdit(doc, desired.text, { replicaId });
+    if (deletedOrdinals.length > 0) {
+      doc.text = currentForSplice;
+    }
+    const textChanged = applyTextEdit(doc, spliceText, { replicaId });
+    if (doc.text.includes(DELETED_EMBED_SENTINEL)) {
+      summary.refused.push(`${entry.file}: a deleted table's placeholder survived the edit - refusing to push`);
+      return undefined;
+    }
+    // Where the new tables' sentinels landed, in order - matched to
+    // `newEmbeds` in ordinal order, then swapped for U+FFFC.
+    const sentinelOffsets: number[] = [];
+    for (let i = 0; i < doc.text.length; i += 1) {
+      if (doc.text[i] === NEW_EMBED_SENTINEL) sentinelOffsets.push(i);
+    }
+    if (sentinelOffsets.length !== newEmbeds.length) {
+      summary.refused.push(`${entry.file}: placed ${sentinelOffsets.length} of ${newEmbeds.length} new table(s) - refusing to push`);
+      return undefined;
+    }
+    if (newEmbeds.length > 0) {
+      doc.text = doc.text.split(NEW_EMBED_SENTINEL).join(OBJECT_REPLACEMENT_CHARACTER);
+    }
     const reconciled = reconcileNoteFormat(doc, desired.paragraphs, replicaId);
     if (!reconciled.ok) {
       summary.refused.push(
@@ -2172,7 +2498,10 @@ export function prepareNoteTextUpdate(
       );
       return undefined;
     }
-    if (!textChanged && !reconciled.changed) {
+    if (newEmbeds.length > 0) {
+      const byOrdinal = [...newEmbeds].sort((a, b) => a.ordinal - b.ordinal);
+      attachNewTableEmbeds(doc, byOrdinal.map((embed, i) => ({ offset: sentinelOffsets[i]!, attachmentId: embed.attachmentId })));
+    } else if (!textChanged && !reconciled.changed) {
       return { status: "unchanged" };
     }
     validateDocumentInvariants(doc);
@@ -2204,6 +2533,18 @@ export function prepareNoteTextUpdate(
     summary.refused.push(`${entry.file}: ${message}`);
     return undefined;
   }
+}
+
+/** Stands in for a new table's U+FFFC during the text splice (see
+ * `prepareNoteTextUpdate`). Private use: never in a note Apple wrote. */
+const NEW_EMBED_SENTINEL = "\uE000";
+/** Marks a deleted table's U+FFFC during the splice (same idea). */
+const DELETED_EMBED_SENTINEL = "\uE001";
+
+/** Which table changes a push may make besides editing existing tables. */
+interface TableStructureOptions {
+  create: boolean;
+  delete: boolean;
 }
 
 function embedSlotsEqual(a: readonly EmbedSlot[], b: readonly EmbedSlot[]): boolean {

@@ -87,26 +87,30 @@ test("prepareTableAttachmentUpdate: a column deletion is written", () => {
   expectWritten(prepareTableAttachmentUpdate(noteRecordName(), desiredGrid, OUR_REPLICA), desiredGrid);
 });
 
-test("prepareTableAttachmentUpdate: a pure reorder is still refused - the diff can't express it as one edit", () => {
+test("prepareTableAttachmentUpdate: a pure reorder goes through as a delete and an insert", () => {
   const record = noteRecordName();
   // Same 2 columns, swapped - a pure reorder with nothing added or removed.
+  // The step planner keeps one column and recreates the other on its far
+  // side (planTableSteps); the cells land exactly as wanted.
   const desiredGrid = [
     ["B0", "A0"],
     ["", ""],
   ];
   const result = prepareTableAttachmentUpdate(record, desiredGrid, OUR_REPLICA);
-  assert.equal(result.ok, false);
-  if (!result.ok) {
-    assert.match(result.reason, /reordered/);
+  assert.equal(result.ok, true, result.ok ? "" : result.reason);
+  if (result.ok) {
+    assert.equal(result.changed, true);
+    assert.deepEqual(gridFromTableDocument(parseTableDocument(Buffer.from(result.mergeableDataBase64, "base64"))), desiredGrid);
   }
 });
 
-test("prepareTableAttachmentUpdate: changing both axes at once is refused with the diff's reason", () => {
+test("prepareTableAttachmentUpdate: changing both axes at once goes through in steps", () => {
   const record = noteRecordName();
-  const result = prepareTableAttachmentUpdate(record, [["one", "two", "three"]], OUR_REPLICA);
-  assert.equal(result.ok, false);
-  if (!result.ok) {
-    assert.match(result.reason, /both row and column counts changed/);
+  const desiredGrid = [["one", "two", "three"]];
+  const result = prepareTableAttachmentUpdate(record, desiredGrid, OUR_REPLICA);
+  assert.equal(result.ok, true, result.ok ? "" : result.reason);
+  if (result.ok) {
+    assert.deepEqual(gridFromTableDocument(parseTableDocument(Buffer.from(result.mergeableDataBase64, "base64"))), desiredGrid);
   }
 });
 
