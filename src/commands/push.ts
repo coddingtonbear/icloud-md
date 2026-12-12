@@ -228,6 +228,11 @@ async function addTablesToCreatedNote(
   return { ok: true, recordChangeTag: noteResult.record.recordChangeTag ?? "" };
 }
 
+/** How many real Notes tables `pull` tracks for a note. */
+function trackedTableCount(state: CloneState, recordName: string): number {
+  return Object.values(state.tableAttachments ?? {}).filter((table) => table.noteRecordName === recordName).length;
+}
+
 function tableRemark(prepared: PreparedCandidate): string | undefined {
   const created = prepared.creates?.length ?? 0;
   const deleted = prepared.updates.filter((u) => u.recordType === "Attachment" && u.fields.Deleted !== undefined).length;
@@ -451,7 +456,14 @@ export async function buildPushPlan(
     if (titleKey.notice !== undefined) {
       notices.push({ level: "warn", message: titleKey.notice });
     }
-    const titleOnly = local.status === "clean";
+    // With --create-tables, a note whose Markdown has more tables than the note has real
+    // tables still carries some as text in Notes (written before tables were created, or
+    // by another tool): it's a candidate even when unedited, so those tables convert.
+    const tablesStillText =
+      options.createTables === true && local.status === "clean" && entry.sharedZoneOwner === undefined
+        ? findMarkdownTableBlocks(localText).length - trackedTableCount(state, recordName)
+        : 0;
+    const titleOnly = local.status === "clean" && tablesStillText <= 0;
     if (titleOnly && statedTitle === entry.frontmatterTitle) {
       continue;
     }
