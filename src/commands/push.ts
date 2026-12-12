@@ -1298,10 +1298,13 @@ export async function buildPushPlan(
     const summary: PushSummary = { conflicts: [], refused: [] };
     const conflictsBefore = summary.conflicts.length;
     const refusedBefore = summary.refused.length;
-    const trackedFileAttachmentIds = new Set(
+    // Each downloaded attachment's path relative to the note's folder - what
+    // pull linked it as, so the embed planner can find that exact link.
+    const noteDir = noteDirOf(entry.file);
+    const trackedFileLinkPaths = new Map(
       Object.entries(state.attachments ?? {})
         .filter(([, attachment]) => attachment.noteRecordName === recordName)
-        .map(([attachmentRecordName]) => attachmentRecordName),
+        .map(([attachmentRecordName, attachment]) => [attachmentRecordName, path.posix.relative(noteDir, attachment.file)]),
     );
     const prepared = await prepareUpdate(
       session,
@@ -1312,7 +1315,7 @@ export async function buildPushPlan(
       record,
       entry,
       localText,
-      trackedFileAttachmentIds,
+      trackedFileLinkPaths,
       replicaIdBytes,
       modificationDateMs,
       titleMode,
@@ -1534,7 +1537,7 @@ async function prepareUpdate(
   record: CloudKitRecord,
   entry: CloneStateNoteEntry,
   localText: string,
-  trackedFileAttachmentIds: ReadonlySet<string>,
+  trackedFileLinkPaths: ReadonlyMap<string, string>,
   replicaId: Uint8Array,
   modificationDateMs: number,
   titleMode: TitleMode,
@@ -1578,7 +1581,7 @@ async function prepareUpdate(
       classified,
       entry,
       localText,
-      trackedFileAttachmentIds,
+      trackedFileLinkPaths,
       replicaId,
       modificationDateMs,
       summary,
@@ -1636,13 +1639,13 @@ async function prepareEmbedCandidate(
   classified: OkNoteRecordResult,
   entry: CloneStateNoteEntry,
   localText: string,
-  trackedFileAttachmentIds: ReadonlySet<string>,
+  trackedFileLinkPaths: ReadonlyMap<string, string>,
   replicaId: Uint8Array,
   modificationDateMs: number,
   summary: PushSummary,
   requestedTitle?: string | undefined,
 ): Promise<PreparedCandidate | undefined> {
-  const plan = planEmbedRepresentations(localText, classified.embedSlots, trackedFileAttachmentIds);
+  const plan = planEmbedRepresentations(localText, classified.embedSlots, trackedFileLinkPaths);
   if (!plan.ok) {
     summary.refused.push(`${entry.file}: ${plan.reason}. Run "icloud-md restore ${entry.file}" to discard your local edit.`);
     return undefined;

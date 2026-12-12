@@ -5,7 +5,7 @@ import { renderMarkdownTable } from "./markdownTable.js";
 import { OBJECT_REPLACEMENT_CHARACTER, type EmbedSlot } from "./noteAttachments.js";
 import { formatEmbedMarker } from "./unknownContent.js";
 
-const NO_FILES = new Set<string>();
+const NO_FILES = new Map<string, string>();
 
 const GALLERY_SLOT: EmbedSlot = {
   kind: "attachment",
@@ -94,10 +94,58 @@ test("a hand-added marker with nothing behind it refuses the push", () => {
   expectRefusal(planEmbedRepresentations(localText, [], NO_FILES), /nothing behind it/);
 });
 
-test("a file attachment tracked from pull keeps the read-only refusal", () => {
-  const fileSlot: EmbedSlot = { kind: "attachment", ref: { attachmentIdentifier: "FILE-1", typeUti: "public.jpeg" } };
-  const result = planEmbedRepresentations("![photo](attachments/photo.jpeg)", [fileSlot], new Set(["FILE-1"]));
-  expectRefusal(result, /file attachment/);
+const PHOTO_SLOT: EmbedSlot = { kind: "attachment", ref: { attachmentIdentifier: "FILE-1", typeUti: "public.jpeg" } };
+const PDF_SLOT: EmbedSlot = { kind: "attachment", ref: { attachmentIdentifier: "FILE-2", typeUti: "com.adobe.pdf" } };
+const FILES = new Map([
+  ["FILE-1", "attachments/my photo.jpeg"],
+  ["FILE-2", "attachments/plan.pdf"],
+]);
+const PHOTO_LINK = "![my photo.jpeg](attachments/my%20photo.jpeg)";
+const PDF_LINK = "[plan.pdf](attachments/plan.pdf)";
+
+test("a tracked image's exact link maps back to its placeholder; edits around it survive", () => {
+  const localText = `Trip\nedited before\n${PHOTO_LINK}\nadded after`;
+  const plan = expectOk(planEmbedRepresentations(localText, [PHOTO_SLOT], FILES));
+  assert.equal(plan.reconstructedBodyText, `Trip\nedited before\n${OBJECT_REPLACEMENT_CHARACTER}\nadded after`);
+  assert.deepEqual(plan.tables, []);
+});
+
+test("file links, markers and tables mix in document order", () => {
+  const table = renderMarkdownTable([["A", "B"]]);
+  const localText = [PDF_LINK, "x", GALLERY_MARKER, table, `inline ${PHOTO_LINK} end`].join("\n");
+  const plan = expectOk(planEmbedRepresentations(localText, [PDF_SLOT, GALLERY_SLOT, TABLE_SLOT, PHOTO_SLOT], FILES));
+  const P = OBJECT_REPLACEMENT_CHARACTER;
+  assert.equal(plan.reconstructedBodyText, [P, "x", P, P, `inline ${P} end`].join("\n"));
+  assert.equal(plan.tables.length, 1);
+});
+
+test("a deleted or edited attachment link refuses", () => {
+  expectRefusal(planEmbedRepresentations("prose only", [PHOTO_SLOT], FILES), /link to attachment.*missing/);
+  expectRefusal(
+    planEmbedRepresentations("![renamed](attachments/my%20photo.jpeg)", [PHOTO_SLOT], FILES),
+    /link to attachment.*missing/,
+  );
+});
+
+test("reordered attachment links refuse", () => {
+  expectRefusal(planEmbedRepresentations(`${PHOTO_LINK}\n${PDF_LINK}`, [PDF_SLOT, PHOTO_SLOT], FILES), /out of order/);
+});
+
+test("a link appearing before a marker it should follow refuses", () => {
+  expectRefusal(
+    planEmbedRepresentations(`${PHOTO_LINK}\n${GALLERY_MARKER}`, [GALLERY_SLOT, PHOTO_SLOT], FILES),
+    /out of order/,
+  );
+});
+
+test("a copied attachment link refuses - this tool can't add attachments", () => {
+  expectRefusal(planEmbedRepresentations(`${PHOTO_LINK}\n${PHOTO_LINK}`, [PHOTO_SLOT], FILES), /more often/);
+});
+
+test("the same attachment shown twice in the note needs both links", () => {
+  const plan = expectOk(planEmbedRepresentations(`${PHOTO_LINK}\nmid\n${PHOTO_LINK}`, [PHOTO_SLOT, PHOTO_SLOT], FILES));
+  const P = OBJECT_REPLACEMENT_CHARACTER;
+  assert.equal(plan.reconstructedBodyText, `${P}\nmid\n${P}`);
 });
 
 test("an identified non-table slot with no marker and no tracked file refuses with the missing-marker reason", () => {

@@ -12,7 +12,7 @@
  */
 
 import { findMarkdownTableBlocks, type MarkdownTableBlock } from "./markdownTable.js";
-import { isTableUti, OBJECT_REPLACEMENT_CHARACTER, type AttachmentReference, type EmbedSlot } from "./noteAttachments.js";
+import { formatAttachmentMarkdown, isTableUti, OBJECT_REPLACEMENT_CHARACTER, type AttachmentReference, type EmbedSlot } from "./noteAttachments.js";
 import { formatEmbedMarker, parseEmbedMarkers } from "./unknownContent.js";
 
 /** One table slot matched to its local markdown block, in document order -
@@ -46,15 +46,20 @@ interface LocalRepresentation {
  * (pull always wrote a marker) or when its attachment id appears among the
  * local markers (pull couldn't render it - an undecodable table, an
  * unresolvable file chain, an unsupported kind). An identified table slot
- * without a marker expects a markdown table block; an id found in
- * `trackedFileAttachmentIds` (attachment records that resolved to downloaded
- * files at pull time, from `state.attachments`) keeps the existing
- * file-attachment refusal - there's no file write path yet.
+ * without a marker expects a markdown table block. An id found in
+ * `trackedFileLinkPaths` (attachment records that resolved to downloaded files
+ * at pull time, from `state.attachments`, mapped to their path relative to
+ * the note's folder) expects the exact link pull wrote for it
+ * (`formatAttachmentMarkdown`)
+ * verbatim, next in document order: it's spliced back to its placeholder like
+ * a marker, so edits around an image or file push while the attachment
+ * itself is never touched. A missing, edited, reordered or duplicated link
+ * refuses - this tool can't add, remove or replace attachments.
  */
 export function planEmbedRepresentations(
   localText: string,
   slots: readonly EmbedSlot[],
-  trackedFileAttachmentIds: ReadonlySet<string>,
+  trackedFileLinkPaths: ReadonlyMap<string, string>,
 ): EmbedRepresentationPlan {
   // Marker and table parsers use LF line positions. Normalize once before
   // discovery and splicing so every offset refers to the same string that
@@ -70,6 +75,9 @@ export function planEmbedRepresentations(
   const representations: LocalRepresentation[] = [];
   let markerCursor = 0;
   let tableCursor = 0;
+  // Where the next file link may start: after the previous representation.
+  let linkSearchFrom = 0;
+  const expectedLinkCounts = new Map<string, number>();
 
   for (const slot of slots) {
     const markerContent =
@@ -92,13 +100,25 @@ export function planEmbedRepresentations(
           end: block.endLine < lineStartOffsets.length ? (lineStartOffsets[block.endLine] ?? localText.length + 1) - 1 : localText.length,
           table: { ref: slot.ref, block },
         });
+        linkSearchFrom = Math.max(linkSearchFrom, representations[representations.length - 1]!.end);
         continue;
       }
-      if (trackedFileAttachmentIds.has(slot.ref.attachmentIdentifier)) {
-        return {
-          ok: false,
-          reason: "this note has a file attachment - it can't be edited through this tool and stays read-only",
-        };
+      const linkPath = trackedFileLinkPaths.get(slot.ref.attachmentIdentifier);
+      if (linkPath !== undefined) {
+        const link = formatAttachmentMarkdown(slot.ref, linkPath);
+        const start = localText.indexOf(link, linkSearchFrom);
+        if (start < 0) {
+          return {
+            ok: false,
+            reason:
+              `the link to attachment ${link} is missing, edited or out of order - ` +
+              "attachment links must be left exactly as this tool wrote them",
+          };
+        }
+        expectedLinkCounts.set(link, (expectedLinkCounts.get(link) ?? 0) + 1);
+        representations.push({ start, end: start + link.length });
+        linkSearchFrom = start + link.length;
+        continue;
       }
       return {
         ok: false,
@@ -129,6 +149,18 @@ export function planEmbedRepresentations(
       };
     }
     representations.push({ start: marker.start, end: marker.end });
+    linkSearchFrom = Math.max(linkSearchFrom, marker.end);
+  }
+
+  // A copied link would otherwise push as literal text and look like a second
+  // image that isn't there.
+  for (const [link, expectedCount] of expectedLinkCounts) {
+    if (countOccurrences(localText, link) > expectedCount) {
+      return {
+        ok: false,
+        reason: `the link to attachment ${link} appears more often than the note has that attachment - this tool can't add attachments; remove the copy`,
+      };
+    }
   }
 
   const extraMarker = markers[markerCursor];
@@ -173,6 +205,14 @@ export function planEmbedRepresentations(
     reconstructedBodyText: reconstructed,
     tables: representations.flatMap((representation) => (representation.table ? [representation.table] : [])),
   };
+}
+
+function countOccurrences(text: string, needle: string): number {
+  let count = 0;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
+    count += 1;
+  }
+  return count;
 }
 
 function computeLineStartOffsets(text: string): number[] {
