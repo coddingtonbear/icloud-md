@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { create, isFieldSet, type MessageInitShape } from "@bufbuild/protobuf";
 import { AttributeRunSchema, ColorSchema, ParagraphStyleSchema, TodoSchema } from "./gen/topotext_pb.js";
 import { reconcileNoteFormat } from "./formatReconcile.js";
-import { decodeNoteFormat } from "./noteFormat.js";
+import { decodeNoteFormat, formatsRoundTripEqual } from "./noteFormat.js";
 import { parseNoteMarkdown } from "./parseNoteMarkdown.js";
 import { applyTextEdit, buildInitialNoteDocument, type NoteDocument, type TextRun } from "./noteDocument.js";
 
@@ -261,6 +261,70 @@ test("an explicit startingListItemNumber of 0 is repaired even when nothing rend
     assert.equal(run.paragraphStyle?.style, 102);
     assert.equal(isFieldSet(run.paragraphStyle!, startField), false);
   }
+});
+
+// --- lists stored above the top indent level ---------------------------------
+// Apple stores an absolute indent per paragraph; markdown only has relative
+// nesting. A list that begins already indented reads as a top-level list
+// (`listDepths`), and the levels it skipped must survive a push.
+
+function storedIndents(doc: NoteDocument): number[] {
+  const decoded = decodeNoteFormat(doc.text, doc.attributeRuns);
+  assert.equal(decoded.status, "ok");
+  if (decoded.status !== "ok") throw new Error("unreachable");
+  return decoded.paragraphs.map((paragraph) => paragraph.indent);
+}
+
+function deepChecklist(): NoteDocument {
+  return docWith("one\ntwo\nlast", [
+    { length: 4, paragraphStyle: { style: 103, alignment: 4, indent: 2, todo: { todoUUID: new Uint8Array(16).fill(1), done: 0 } } },
+    { length: 4, paragraphStyle: { style: 103, alignment: 4, indent: 2, todo: { todoUUID: new Uint8Array(16).fill(2), done: 0 } } },
+    { length: 4 },
+  ]);
+}
+
+test("a list stored above the top level matches its top-level markdown: nothing is rewritten", () => {
+  const doc = deepChecklist();
+  const runsBefore = doc.attributeRuns;
+  const result = reconcileNoteFormat(doc, desired("- [ ] one\n- [ ] two\nlast").paragraphs, REPLICA_A);
+  assert.deepEqual(result, { ok: true, changed: false });
+  assert.equal(doc.attributeRuns, runsBefore);
+});
+
+test("checking an item in a list stored above the top level leaves every stored indent alone", () => {
+  const doc = deepChecklist();
+  const result = reconcileNoteFormat(doc, desired("- [ ] one\n- [x] two\nlast").paragraphs, REPLICA_A);
+  assert.deepEqual(result, { ok: true, changed: true });
+  assert.deepEqual(storedIndents(doc), [2, 2, 0]);
+  assert.equal(doc.attributeRuns[1]?.paragraphStyle?.todo?.done, 1);
+});
+
+test("nesting an item in a list stored above the top level moves it relative to its stored indent", () => {
+  const doc = deepChecklist();
+  const wanted = desired("- [ ] one\n  - [ ] two\nlast").paragraphs;
+  assert.deepEqual(reconcileNoteFormat(doc, wanted, REPLICA_A), { ok: true, changed: true });
+  assert.deepEqual(storedIndents(doc), [2, 3, 0]);
+  // ...and un-nesting it again brings it back, not down to the very top.
+  assert.deepEqual(reconcileNoteFormat(doc, desired("- [ ] one\n- [ ] two\nlast").paragraphs, REPLICA_A), { ok: true, changed: true });
+  assert.deepEqual(storedIndents(doc), [2, 2, 0]);
+});
+
+test("a line turned into an item of a list stored above the top level joins it at the list's own level", () => {
+  const doc = deepChecklist();
+  const wanted = desired("- [ ] one\n- [ ] two\n- [ ] last").paragraphs;
+  assert.deepEqual(reconcileNoteFormat(doc, wanted, REPLICA_A), { ok: true, changed: true });
+  assert.deepEqual(storedIndents(doc), [2, 2, 2]);
+  const decoded = decodeNoteFormat(doc.text, doc.attributeRuns);
+  assert.equal(decoded.status, "ok");
+  if (decoded.status !== "ok") return;
+  assert.equal(formatsRoundTripEqual(decoded.paragraphs, wanted), true);
+});
+
+test("changing the kind of an item stored above the top level keeps its stored indent", () => {
+  const doc = deepChecklist();
+  assert.deepEqual(reconcileNoteFormat(doc, desired("- one\n- [ ] two\nlast").paragraphs, REPLICA_A), { ok: true, changed: true });
+  assert.deepEqual(storedIndents(doc), [2, 2, 0]);
+  assert.equal(doc.attributeRuns[0]?.paragraphStyle?.style, 100);
 });
 
 test("misaligned desired paragraphs refuse rather than guess", () => {

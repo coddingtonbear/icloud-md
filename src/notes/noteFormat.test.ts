@@ -5,11 +5,14 @@ import { AttributeRunSchema } from "./gen/topotext_pb.js";
 import {
   decodeNoteFormat,
   formatsRoundTripEqual,
+  listDepths,
   normalizeSpans,
   PLAIN_STYLE,
   type FormatParagraph,
   type InlineSpan,
 } from "./noteFormat.js";
+import { parseNoteMarkdown } from "./parseNoteMarkdown.js";
+import { renderNoteMarkdown } from "./renderNoteMarkdown.js";
 
 function runs(...inits: MessageInitShape<typeof AttributeRunSchema>[]) {
   return inits.map((init) => create(AttributeRunSchema, init));
@@ -252,4 +255,80 @@ test("empty paragraphs use attributes at their start and final empty paragraphs 
     ["", 3, "todoList", true],
     ["", 5, "body", undefined],
   ]);
+});
+
+// --- list depth: the projection of `indent` ----------------------------------
+
+function listItem(indent: number, overrides: Partial<FormatParagraph> = {}): FormatParagraph {
+  return paragraph("item", { kind: "bulletList", indent, ...overrides });
+}
+
+test("listDepths is the stored indent itself for well-formed nesting", () => {
+  const paragraphs = [0, 1, 2, 1, 0].map((indent) => listItem(indent));
+  assert.deepEqual(listDepths(paragraphs), [0, 1, 2, 1, 0]);
+});
+
+test("listDepths opens every list at the top, however deep it is stored", () => {
+  // The shape of the real note this was found on (2026-12-21): a checklist
+  // stored at indent 2 under an indented body line, then - after an empty
+  // line - a bullet list whose first item is stored at indent 1.
+  const paragraphs = [
+    paragraph("Places:", { indent: 1 }),
+    listItem(2, { kind: "todoList", done: false }),
+    listItem(2, { kind: "todoList", done: false }),
+    paragraph(""),
+    listItem(1),
+    listItem(1),
+    listItem(2),
+    listItem(3),
+    listItem(1),
+  ];
+  assert.deepEqual(listDepths(paragraphs), [0, 0, 0, 0, 0, 0, 1, 2, 0]);
+});
+
+test("listDepths nests one level per step and starts over below every open level", () => {
+  // A jump of two levels can only nest one; dropping below the list's first
+  // item has no parent to return to, so it starts a new top-level list.
+  assert.deepEqual(listDepths([0, 2, 2, 1, 3].map((indent) => listItem(indent))), [0, 1, 1, 1, 2]);
+  assert.deepEqual(listDepths([2, 3, 1, 2].map((indent) => listItem(indent))), [0, 1, 0, 1]);
+});
+
+test("listDepths keeps a type switch at one level a sibling, and restarts at a blockquote boundary", () => {
+  assert.deepEqual(
+    listDepths([listItem(0), listItem(1), listItem(1, { kind: "numberedList" }), listItem(1)]),
+    [0, 1, 1, 1],
+  );
+  assert.deepEqual(listDepths([listItem(0), listItem(1, { blockQuoteLevel: 1 })]), [0, 0]);
+});
+
+test("listDepths agrees with what the rendered markdown parses back to", () => {
+  // Exhaustive over every list of up to three items at stored indents 0-3
+  // in each kind: whatever the stored levels, the depth reported here is
+  // the depth `parseNoteMarkdown` reads off the rendering - which is what
+  // makes comparing depths (rather than stored indents) a faithful gate.
+  const kinds = ["bulletList", "numberedList", "todoList"] as const;
+  for (let length = 1; length <= 3; length += 1) {
+    for (let code = 0; code < 12 ** length; code += 1) {
+      const paragraphs: FormatParagraph[] = [];
+      for (let i = 0, rest = code; i < length; i += 1, rest = Math.floor(rest / 12)) {
+        const kind = kinds[rest % 3]!;
+        paragraphs.push(paragraph(`item ${i}`, { kind, indent: Math.floor((rest % 12) / 3), ...(kind === "todoList" ? { done: false } : {}) }));
+      }
+      const back = parseNoteMarkdown(renderNoteMarkdown(paragraphs));
+      assert.equal(back.status, "ok");
+      if (back.status !== "ok") return;
+      assert.deepEqual(
+        back.paragraphs.map((p) => p.indent),
+        listDepths(paragraphs),
+        paragraphs.map((p) => `${p.kind}@${p.indent}`).join(" "),
+      );
+    }
+  }
+});
+
+test("projection equality: the level a list starts at is outside the projection, its nesting is not", () => {
+  const stored = [listItem(2), listItem(2), listItem(3)];
+  assert.equal(formatsRoundTripEqual(stored, [listItem(0), listItem(0), listItem(1)]), true);
+  assert.equal(formatsRoundTripEqual(stored, [listItem(0), listItem(0), listItem(0)]), false);
+  assert.equal(formatsRoundTripEqual(stored, [listItem(0), listItem(1), listItem(2)]), false);
 });

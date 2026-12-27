@@ -632,9 +632,13 @@ test("an Obsidian itinerary note round-trips byte for byte", () => {
 
 test("readsBackFaithfully reports whether a note survives the pull-side round trip", () => {
   assert.equal(readsBackFaithfully([p("body", "---"), p("body", "#### Deep")]), true);
-  // A list nested two levels deeper than its parent has no markdown
-  // spelling that parses back to the same indents.
-  assert.equal(readsBackFaithfully([p("bulletList", "a"), p("bulletList", "b", { indent: 2 })]), false);
+  // A list nested two levels deeper than its parent reads back nested one
+  // level: the skipped level is outside the projection (`listDepths`).
+  assert.equal(readsBackFaithfully([p("bulletList", "a"), p("bulletList", "b", { indent: 2 })]), true);
+  // A numbered item stored *shallower* than the one above starts a new list
+  // in Notes, but markdown runs the two together into one - no spelling
+  // keeps them apart, so the note is refused.
+  assert.equal(readsBackFaithfully([p("numberedList", "a", { indent: 1 }), p("numberedList", "b")]), false);
 });
 
 test("a fence left unclosed in a list item doesn't take the next item's line with it", () => {

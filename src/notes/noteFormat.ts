@@ -67,8 +67,10 @@ export interface InlineSpan extends InlineStyle {
 
 export interface FormatParagraph {
   kind: ParagraphKind;
-  /** List nesting depth (0 = top level). Carried for every kind but only
-   * meaningful - and only round-trip-compared - on list kinds. */
+  /** Apple's stored indent level (0 = top level). Carried for every kind but
+   * only meaningful on list kinds - and even there it is the *stored* level,
+   * not the nesting markdown can express: see `listDepths`, which is what
+   * the round trip actually compares. */
   indent: number;
   blockQuoteLevel: number;
   /** Checklist state; only present on `todoList`. */
@@ -366,6 +368,61 @@ export function projectedKind(kind: ParagraphKind): ParagraphKind {
   return kind === "dashList" ? "bulletList" : kind;
 }
 
+/**
+ * Each paragraph's list nesting depth as markdown can express it (0 for
+ * anything that isn't a list item) - the projection of `indent`.
+ *
+ * Markdown only has *relative* nesting: an item is one level deeper than
+ * the item it sits under, and a list's first item is always at the top.
+ * Apple stores an absolute level per paragraph instead, so a note can hold
+ * a list that begins already indented - a checklist tabbed in under an
+ * indented body line, or a bullet left at level 1 after the item above it
+ * was turned back into text (both seen on a real note, 2026-12-21). Those
+ * render as ordinary top-level lists, and the levels they skipped are
+ * outside the projection, exactly like a body paragraph's indent: never
+ * compared, and left untouched on the wire by a push.
+ *
+ * This walks the same stack `buildListNodes` nests by, so the depth it
+ * reports is the depth the rendered markdown parses back to: a run of
+ * consecutive list items (one blockquote level) opens at depth 0, an item
+ * stored deeper than the one above nests exactly one level however far it
+ * jumps, and an item stored shallower than every open level starts over at
+ * the top. For well-formed nesting - all markdown can produce - the depth
+ * is the stored indent itself.
+ */
+export function listDepths(paragraphs: readonly FormatParagraph[]): number[] {
+  const depths: number[] = [];
+  let stack: { indent: number; ordered: boolean }[] = [];
+  let previous: FormatParagraph | undefined;
+  for (const paragraph of paragraphs) {
+    if (!isListKind(paragraph.kind)) {
+      stack = [];
+      depths.push(0);
+      previous = paragraph;
+      continue;
+    }
+    if (!previous || !isListKind(previous.kind) || previous.blockQuoteLevel !== paragraph.blockQuoteLevel) {
+      stack = [];
+    }
+    const ordered = paragraph.kind === "numberedList";
+    while (stack.length > 0 && stack[stack.length - 1]!.indent > paragraph.indent) {
+      stack.pop();
+    }
+    const top = stack[stack.length - 1];
+    if (top && top.indent === paragraph.indent && top.ordered !== ordered) {
+      // A type switch at the same level is a sibling list, not a deeper one.
+      stack.pop();
+    }
+    const parent = stack[stack.length - 1];
+    if (!parent || parent.indent < paragraph.indent) {
+      stack.push({ indent: paragraph.indent, ordered });
+    }
+    depths.push(stack.length - 1);
+    previous = paragraph;
+  }
+  return depths;
+}
+
 /** The effective first number a rendered numbered list would carry - only
  * compared at the start of a run of numbered items, since markdown re-derives
  * every later item's number by incrementing. */
@@ -378,12 +435,16 @@ function effectiveStartNumber(paragraph: FormatParagraph): number {
  * tool renders. The previous paragraph on each side feeds the numbered-list
  * group-start rule: only a group's first item compares its effective start
  * number, since markdown re-derives every later item's number by counting.
+ * `depthA`/`depthB` are the paragraphs' entries in their own side's
+ * `listDepths` - nesting is compared there, not on the stored `indent`.
  */
 export function paragraphProjectionsEqual(
   rawA: FormatParagraph,
   rawB: FormatParagraph,
   previousA: FormatParagraph | undefined,
   previousB: FormatParagraph | undefined,
+  depthA: number,
+  depthB: number,
 ): boolean {
   const a = trimTrailingWhitespace(rawA);
   const b = trimTrailingWhitespace(rawB);
@@ -393,7 +454,7 @@ export function paragraphProjectionsEqual(
   if (a.blockQuoteLevel !== b.blockQuoteLevel) {
     return false;
   }
-  if (isListKind(a.kind) && a.indent !== b.indent) {
+  if (isListKind(a.kind) && depthA !== depthB) {
     return false;
   }
   if (a.kind === "todoList" && (a.done ?? false) !== (b.done ?? false)) {
@@ -426,15 +487,18 @@ export function paragraphProjectionsEqual(
  * Whether two decoded formats agree on every dimension this tool renders -
  * the round-trip gate for Step 2 (`parse(render(doc))` must reproduce the
  * model). Compared on the *projection*: dimensions we deliberately don't
- * render (colors, fonts, non-list indents, dash-vs-bullet, bare-URL links,
- * inline styling inside monospaced blocks...) don't participate.
+ * render (colors, fonts, non-list indents, the level a list starts at,
+ * dash-vs-bullet, bare-URL links, inline styling inside monospaced
+ * blocks...) don't participate.
  */
 export function formatsRoundTripEqual(a: readonly FormatParagraph[], b: readonly FormatParagraph[]): boolean {
   if (a.length !== b.length) {
     return false;
   }
+  const depthsA = listDepths(a);
+  const depthsB = listDepths(b);
   for (let i = 0; i < a.length; i += 1) {
-    if (!paragraphProjectionsEqual(a[i]!, b[i]!, a[i - 1], b[i - 1])) {
+    if (!paragraphProjectionsEqual(a[i]!, b[i]!, a[i - 1], b[i - 1], depthsA[i]!, depthsB[i]!)) {
       return false;
     }
   }
