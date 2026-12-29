@@ -385,9 +385,10 @@ function pushBlockLines(lines: string[], node: BlockContent, blockQuoteLevel: nu
  * `todoList`. Bullet and dash lists both render as `-` items (fidelity
  * mapping; the model's projection collapses them, and untouched dash
  * paragraphs keep style 101 on the wire). A type switch at the same depth
- * opens a sibling list; an indent jump deeper than one level nests as far
- * as the structure allows and is caught by the round-trip gate (Apple's own
- * editors only indent one step at a time).
+ * opens a sibling list. Only relative nesting can be written: a list
+ * stored above the top level opens at the top, and an indent jump deeper
+ * than one level nests one - `listDepths` (noteFormat.ts) mirrors this
+ * stack, and is what the round-trip gate compares.
  */
 function buildListNodes(
   paragraphs: readonly FormatParagraph[],

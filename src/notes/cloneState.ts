@@ -17,9 +17,13 @@ export interface CloneStateNoteEntry {
   /**
    * Set when this note contains content this tool couldn't fully parse (an
    * unresolvable embed, or unrecognized structure) - see the Safety
-   * Guarantee Audit dev notes. Purely informational: `push` never trusts
-   * this field, re-deriving the same check fresh from the live remote
-   * record every time. Absent when the note is fully publishable.
+   * Guarantee Audit dev notes. `push` never trusts this field to *allow* an
+   * edit - it re-derives the same check fresh from the live remote record
+   * every time - but does refuse on it: a note carrying it has a plain-text
+   * file, which mustn't be pushed as the note's formatting should the live
+   * record have become editable since (`staleReadOnlyRefusal` in push.ts).
+   * Pull re-checks these notes and clears it. Absent when the note is fully
+   * publishable.
    */
   unpublishableReason?: string | undefined;
   /**

@@ -1258,8 +1258,17 @@ export async function buildPushPlan(
         });
         continue;
       }
+      // The merge rewrites the file from the live rendering, so the tracked
+      // read-only flag follows the live record too - left stale, a note
+      // that just became editable would be refused forever (see
+      // `staleReadOnlyRefusal`), since the tag no longer brings it back.
+      const { unpublishableReason: _stale, ...entryWithoutReason } = entry;
+      const mergedEntry: CloneStateNoteEntry =
+        classified.unpublishableReason === undefined
+          ? entryWithoutReason
+          : { ...entryWithoutReason, unpublishableReason: classified.unpublishableReason };
       entries.push(
-        await planRemoteChangedMerge(targetDir, state, recordName, entry, frontmatter, localText, {
+        await planRemoteChangedMerge(targetDir, state, recordName, mergedEntry, frontmatter, localText, {
           remoteText: classified.markdownText,
           remoteTag: record.recordChangeTag ?? entry.recordChangeTag,
         }),
@@ -1408,6 +1417,28 @@ export async function buildPushPlan(
 }
 
 /**
+ * Why a note that was read-only at the last pull can't be pushed even though
+ * its live record now reads as editable.
+ *
+ * A read-only note's file is its *plain text* - the fallback shape, with no
+ * headings, list markers or checkboxes (`classifyNoteRecord`). Nothing in
+ * the file says so; only the tracked entry's `unpublishableReason` does. If
+ * the note later becomes editable with its record unchanged - a newer
+ * version of this tool learning to render it is the usual way - the live
+ * check alone would wave the push through, and the plain text would be read
+ * as the formatting the user wants: every heading, list and checked item
+ * stripped from the real note (it happened, 2026-12-27). So the tracked
+ * flag is the one thing push does trust, in the refusing direction only. A
+ * pull re-renders the file and clears it (`refetchReadOnlyNotes`).
+ */
+function staleReadOnlyRefusal(file: string): string {
+  return (
+    "this note was read-only when it was last pulled, so its file holds the note's plain text without " +
+    `its formatting - pushing it would strip the formatting from the note. Run "icloud-md pull" to refresh ${file} first.`
+  );
+}
+
+/**
  * The remote-changed update path: a real 3-way merge of the remote text into
  * the local edit, using the same machinery `pull` does, run during planning
  * so `status` and `push --dry-run` show the merged reality (see the "status
@@ -1525,7 +1556,7 @@ export async function runPush(targetDir: string, options: PushOptions = {}): Pro
  * text update is included, it's always `updates[0]` - callers rely on that
  * to know which result in a batch is the Note record's.
  */
-async function prepareUpdate(
+export async function prepareUpdate(
   session: IcloudSession,
   ckdatabasewsUrl: string,
   dsid: string,
@@ -1564,6 +1595,10 @@ async function prepareUpdate(
       `${entry.file}: this note ${classified.unpublishableReason ?? "contains content this tool can't parse"} - it can't be safely edited. ` +
         `Run "icloud-md restore ${entry.file}" to discard your local edit.`,
     );
+    return undefined;
+  }
+  if (entry.unpublishableReason !== undefined) {
+    summary.refused.push(`${entry.file}: ${staleReadOnlyRefusal(entry.file)}`);
     return undefined;
   }
 

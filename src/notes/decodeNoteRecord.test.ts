@@ -184,6 +184,30 @@ test("a note with trailing spaces stays publishable; the rendering trims them", 
   assert.equal(result.markdownText, "Title\nFried Egg\nplain");
 });
 
+test("a list stored above the top indent level stays publishable and renders at the top", () => {
+  // Regression (2026-12-21): Apple stores an absolute indent per paragraph,
+  // so a checklist tabbed in under an indented body line begins at level 2
+  // with no parent items - nesting markdown can't spell. The reparse came
+  // back at level 0, the gate compared stored indents, and the whole note
+  // fell back to plain text and became read-only.
+  const record = makeRecord({
+    TextDataEncrypted: encodeTextField("Title\nPlaces:\nfirst\nsecond\n\nlone\nchild", [
+      { length: 6, paragraphStyle: { style: 0 } },
+      { length: 8, paragraphStyle: { style: 3, indent: 1 } },
+      { length: 6, paragraphStyle: { style: 103, indent: 2, todo: { todoUUID: new Uint8Array(16).fill(1), done: 0 } } },
+      { length: 7, paragraphStyle: { style: 103, indent: 2, todo: { todoUUID: new Uint8Array(16).fill(2), done: 1 } } },
+      { length: 1 },
+      { length: 5, paragraphStyle: { style: 100, indent: 1 } },
+      { length: 5, paragraphStyle: { style: 100, indent: 2 } },
+    ]),
+  });
+  const result = classifyNoteRecord(record);
+  assert.equal(result.status, "ok");
+  if (result.status !== "ok") return;
+  assert.equal(result.publishable, true, result.unpublishableReason);
+  assert.equal(result.markdownText, "# Title\nPlaces:\n- [ ] first\n- [x] second\n\n- lone\n  - child");
+});
+
 // --- filename-as-title stripping -------------------------------------------
 
 test("filename mode leaves the title paragraph out of the markdown", () => {

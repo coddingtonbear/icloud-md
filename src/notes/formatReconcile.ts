@@ -12,7 +12,8 @@
  * cloned from its underlying run, and only the fields whose rendered
  * projection actually differs are overlaid. Everything this tool doesn't
  * render - colors, emphasis, fonts on unchanged bold spans, non-list
- * indents, dash-list style values, bare-URL link fields, attachmentInfo,
+ * indents, the level a list starts at, dash-list style values, bare-URL
+ * link fields, attachmentInfo,
  * paragraph uuids, protobuf unknown fields - rides along untouched.
  * Comparisons happen in the same normalized projection the round-trip gate
  * uses, so e.g. a bare-URL link (link == its own text) is never "removed"
@@ -33,6 +34,7 @@ import {
   decodeNoteFormat,
   inlineStylesEqual,
   isListKind,
+  listDepths,
   normalizeSpans,
   paragraphProjectionsEqual,
   projectedKind,
@@ -116,12 +118,23 @@ export function reconcileNoteFormat(doc: NoteDocument, desired: readonly FormatP
     }
   }
 
+  // Nesting is compared - and written - as markdown depth, not as Apple's
+  // stored indent: see `listDepths`.
+  const currentDepths = listDepths(current.paragraphs);
+  const desiredDepths = listDepths(desired);
   const changedIndexes: number[] = [];
   for (let i = 0; i < desired.length; i += 1) {
     if (
       needsFreshTodoUuid.has(i) ||
       needsStartRepair.has(i) ||
-      !paragraphProjectionsEqual(current.paragraphs[i]!, desired[i]!, current.paragraphs[i - 1], desired[i - 1])
+      !paragraphProjectionsEqual(
+        current.paragraphs[i]!,
+        desired[i]!,
+        current.paragraphs[i - 1],
+        desired[i - 1],
+        currentDepths[i]!,
+        desiredDepths[i]!,
+      )
     ) {
       changedIndexes.push(i);
     }
@@ -136,6 +149,7 @@ export function reconcileNoteFormat(doc: NoteDocument, desired: readonly FormatP
       desired[index]!,
       current.paragraphs[index + 1]?.start,
       needsFreshTodoUuid.has(index),
+      storedIndentFor(index, current.paragraphs, currentDepths, desired, desiredDepths),
     ),
   );
   doc.attributeRuns = rewriteAttributeRuns(doc.attributeRuns, plans);
@@ -164,6 +178,49 @@ interface ParagraphPlan {
   /** The paragraph's inherited todo uuid duplicates an earlier item's - its
    * runs must take `todoUuid` even though nothing rendered differs. */
   forceFreshTodoUuid: boolean;
+  /** The indent the paragraph should be stored at - its current one
+   * whenever its markdown depth already matches. See `storedIndentFor`. */
+  storedIndent: number;
+}
+
+/**
+ * The indent a rewritten paragraph should be stored at: 0 for anything
+ * that isn't a list item, and for a list item already at the desired
+ * markdown depth, the indent it has now.
+ *
+ * A list that begins already indented (`listDepths`) keeps the levels it
+ * skipped: markdown can't express them, so an edit must not flatten them.
+ * The desired depth is therefore written *relative to what's stored* - an
+ * item that was already a list item moves by the difference in depth, and
+ * one that just became a list item takes the skipped levels of the list
+ * item next to it (the one above, else the one below). In a list that
+ * starts at the top, as nearly all do, that is simply the desired depth.
+ * Nothing here is trusted on its own: push re-decodes the document it is
+ * about to upload and refuses unless its depths match the desired ones.
+ */
+function storedIndentFor(
+  index: number,
+  current: readonly FormatParagraph[],
+  currentDepths: readonly number[],
+  desired: readonly FormatParagraph[],
+  desiredDepths: readonly number[],
+): number {
+  const want = desired[index]!;
+  if (!isListKind(want.kind)) {
+    return 0;
+  }
+  const have = current[index]!;
+  const depth = desiredDepths[index]!;
+  if (isListKind(have.kind)) {
+    return Math.max(0, have.indent + depth - currentDepths[index]!);
+  }
+  for (const neighbour of [index - 1, index + 1]) {
+    const beside = current[neighbour];
+    if (beside && isListKind(beside.kind) && isListKind(desired[neighbour]!.kind) && beside.blockQuoteLevel === want.blockQuoteLevel) {
+      return depth + Math.max(0, beside.indent - currentDepths[neighbour]!);
+    }
+  }
+  return depth;
 }
 
 interface SpanInterval {
@@ -177,6 +234,7 @@ function buildParagraphPlan(
   desired: FormatParagraph,
   nextStart: number | undefined,
   forceFreshTodoUuid: boolean,
+  storedIndent: number,
 ): ParagraphPlan {
   const start = current.start;
   // `decodeNoteFormat` retains wire offsets, so this also covers both code
@@ -192,6 +250,7 @@ function buildParagraphPlan(
     desiredSpans: spanIntervals({ ...desired, start }, end),
     todoUuid: uuidBytes(),
     forceFreshTodoUuid,
+    storedIndent,
   };
 }
 
@@ -331,7 +390,7 @@ function overlayParagraphStyle(piece: AttributeRun, plan: ParagraphPlan): void {
     return;
   }
 
-  const needIndent = isListKind(desired.kind) && current.indent !== desired.indent;
+  const needIndent = isListKind(desired.kind) && current.indent !== plan.storedIndent;
   const needQuote = current.blockQuoteLevel !== desired.blockQuoteLevel;
   const needDone = desired.kind === "todoList" && (current.done ?? false) !== (desired.done ?? false);
   const needStart = desired.kind === "numberedList" && effectiveStart(current.startNumber) !== effectiveStart(desired.startNumber);
@@ -350,7 +409,7 @@ function overlayParagraphStyle(piece: AttributeRun, plan: ParagraphPlan): void {
   }
   const ps = piece.paragraphStyle;
   if (needIndent) {
-    ps.indent = desired.indent;
+    ps.indent = plan.storedIndent;
   }
   if (needQuote) {
     ps.blockQuoteLevel = desired.blockQuoteLevel;
@@ -391,7 +450,7 @@ function freshParagraphStyle(desired: FormatParagraph, piece: AttributeRun, plan
     style: KIND_TO_STYLE[projectedKind(desired.kind)],
     alignment: 4,
     writingDirection: 0,
-    indent: isListKind(desired.kind) ? desired.indent : 0,
+    indent: plan.storedIndent,
     ...(desired.kind === "todoList"
       ? {
           todo: create(TodoSchema, {

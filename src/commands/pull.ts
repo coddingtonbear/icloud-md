@@ -9,6 +9,8 @@ import {
   type CloudKitRecord,
   type SharedZoneChanges,
   type SkippedSharedZone,
+  noteZone,
+  type NoteZone,
 } from "../cloudkit/databaseClient.js";
 import type { IcloudSession } from "../session.js";
 import {
@@ -238,6 +240,21 @@ export async function runPull(
       sharedZoneRecords.push({ ownerRecordName: zone.zoneID.ownerRecordName, records: zone.records });
     }
     sources.push({ records: zone.records, sharedZoneOwner: zone.zoneID.ownerRecordName, resynced: zone.resyncedFromScratch });
+  }
+  // Read-only notes get a second look on every pull - see
+  // `refetchReadOnlyNotes`. A failed lookup costs nothing but the look.
+  try {
+    const delivered = new Set(sources.flatMap((source) => source.records.map((record) => record.recordName)));
+    const lookup = (zone: NoteZone, recordNames: string[]): Promise<CloudKitRecord[]> =>
+      lookupRecords(auth.session, ckdatabasewsUrl, auth.dsid, zone.database, zone.zoneID, recordNames);
+    for (const recovered of await refetchReadOnlyNotes(lookup, notes, delivered, titleMode)) {
+      sources.push({ ...recovered, resynced: false });
+    }
+  } catch (cause) {
+    summary.notices.push({
+      level: "warn",
+      message: `Couldn't re-check this vault's read-only notes (${cause instanceof Error ? cause.message : String(cause)}) - the next pull will try again`,
+    });
   }
   // A skipped zone yielded no new sync token - carry the stored one forward
   // so the zone resumes incrementally on a later pull instead of refetching
@@ -845,6 +862,55 @@ async function backfillSharePermissions(
         : [];
     zone.records.push(...folderRecords, ...shareRecords);
   }
+}
+
+/**
+ * Looks up the tracked notes that were read-only at the last sync and
+ * returns the ones that aren't any more, grouped by zone, for the record
+ * loop to process like any other delivery.
+ *
+ * A read-only note's file is the plain-text fallback, and what would
+ * replace it with a proper rendering is the record being delivered again -
+ * which an incremental fetch only does when the record *changes*. But the
+ * usual reason such a note becomes editable is a newer version of this
+ * tool learning to render it, with the record exactly as it was: nothing
+ * would ever re-deliver it, and the note would stay read-only for good
+ * (`push` refuses it on the tracked flag - `staleReadOnlyRefusal`). So
+ * every pull asks for these notes by name and re-runs the check. One
+ * lookup per zone that has any; most vaults have none.
+ *
+ * A note the fetch already delivered is left to that delivery, and one
+ * that is still read-only isn't returned at all - re-processing it would
+ * change nothing. The record loop takes it from there: the tracked flag no
+ * longer matching (`trackedEntryMatches`) is what makes it rewrite the
+ * file, merging any local edit against the plain-text base copy.
+ */
+export async function refetchReadOnlyNotes(
+  lookup: (zone: NoteZone, recordNames: string[]) => Promise<CloudKitRecord[]>,
+  notes: Readonly<CloneState["notes"]>,
+  delivered: ReadonlySet<string>,
+  titleMode: TitleMode,
+): Promise<Array<{ records: CloudKitRecord[]; sharedZoneOwner?: string | undefined }>> {
+  const namesByOwner = new Map<string | undefined, string[]>();
+  for (const [recordName, entry] of Object.entries(notes)) {
+    if (entry.unpublishableReason === undefined || delivered.has(recordName)) {
+      continue;
+    }
+    const names = namesByOwner.get(entry.sharedZoneOwner) ?? [];
+    names.push(recordName);
+    namesByOwner.set(entry.sharedZoneOwner, names);
+  }
+  const recovered: Array<{ records: CloudKitRecord[]; sharedZoneOwner?: string | undefined }> = [];
+  for (const [sharedZoneOwner, recordNames] of namesByOwner) {
+    const records = (await lookup(noteZone(sharedZoneOwner), recordNames)).filter((record) => {
+      const decoded = classifyNoteRecord(record, { titleMode });
+      return record.recordType === "Note" && decoded.status === "ok" && decoded.publishable;
+    });
+    if (records.length > 0) {
+      recovered.push({ records, sharedZoneOwner });
+    }
+  }
+  return recovered;
 }
 
 /** What a pull derives from a delivered record, beyond its change tag, that

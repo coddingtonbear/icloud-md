@@ -486,10 +486,13 @@ integration never gets to it.
   (auto-merging non-overlapping edits, flagging overlapping ones), not a
   reimplementation of Notes' own internal merge behavior.
 - **Formatting fidelity has edges.** Hashtags/mentions aren't handled yet;
-  a handful of rare cases (list groups that start above the top indent
-  level, some unusual CommonMark adjacency, blockquotes that round-trip
-  correctly but don't actually render in the iCloud web client) fall back
-  to read-only rather than risk a mis-parse.
+  a handful of rare cases (some unusual CommonMark adjacency, blockquotes
+  that round-trip correctly but don't actually render in the iCloud web
+  client) fall back to read-only rather than risk a mis-parse. A list that
+  Notes shows already indented — tabbed in under an indented line, with no
+  parent item above it — appears in the file as an ordinary top-level
+  list, since Markdown can only nest an item under another; the extra
+  indentation is kept in Notes when you push.
 
 ## How it works
 
